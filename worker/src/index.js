@@ -51,9 +51,41 @@ const isMaster = (req, env) => {
 // Admin WRITES are frozen at BOTH levels — that is the actual leverage. The level
 // only decides whether her buyers are affected.
 const SUSPEND_LEVELS = ["1", "admin"];
+// ---- Paid? Paste the M-Pesa message (2026-11-26) ----
+// The owner pastes the M-Pesa message for our bill in the admin. It is sent to the agency CRM, which
+// reads it (paid to the right number, recent, a code never used before) and answers. While a good one
+// waits for a yes or no, KV "pay_claim" = { code, amount, at } and the admin is open again whatever
+// "suspended" says. The answer is fetched on the owner's next admin load: yes clears the lock and the
+// reminder; no drops the claim, so the lock is back, and "pay_rejected" names the code for the banner.
+// Needs the SHOP_PAY_KEY secret (the same value on the CRM Worker). Never in "data": it is our bill.
+const PAY_SLUG = "purple-bear";
+const payHook = (env) => (env.PAY_HOOK || "https://agency.essenceautomations.com/hook/shop-pay/").replace(/\/+$/, "/") + PAY_SLUG;
+const payKey = (env) => "Bearer " + String(env.SHOP_PAY_KEY || "").trim();
+async function payClaimSync(env) {
+  let c = null;
+  try { c = JSON.parse((await env.BAGS.get("pay_claim")) || "null"); } catch { c = null; }
+  if (!c || !c.code) return null;
+  try {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 4000);
+    const r = await fetch(payHook(env) + "/" + encodeURIComponent(c.code), { headers: { Authorization: payKey(env) }, signal: ctl.signal });
+    clearTimeout(t);
+    const j = r.ok ? await r.json() : null;
+    if (j && j.status === "confirmed") {
+      await env.BAGS.put("suspended", "0");
+      for (const k of ["suspend_due", "suspend_owed", "billing_notice", "pay_claim", "pay_rejected"]) await env.BAGS.delete(k);
+      return null;
+    }
+    if (j && (j.status === "rejected" || j.status === "unknown")) {
+      await env.BAGS.delete("pay_claim");
+      await env.BAGS.put("pay_rejected", c.code);
+      return null;
+    }
+  } catch { /* the CRM did not answer: leave it as it is and ask again next time */ }
+  return c;
+}
 const suspendBlock = async (req, env) => {
   if (isMaster(req, env)) return null;
-  if (SUSPEND_LEVELS.includes(await env.BAGS.get("suspended"))) {
+  if (SUSPEND_LEVELS.includes(await env.BAGS.get("suspended")) && !(await env.BAGS.get("pay_claim"))) {
     return json({ error: "account suspended; contact billing to restore the store" }, 403);
   }
   return null;
@@ -945,7 +977,10 @@ export default {
       // true in BOTH paused states (so the admin write-locks either way);
       // `suspendLevel` tells the PUBLIC site whether to go dark ("full") or stay
       // live ("admin"). Null when active.
-      const _sus = await env.BAGS.get("suspended");
+      // A pasted payment still being checked: fetch the answer (the admin only), and until there is
+      // one the shop counts as not suspended.
+      const _claim = isAuthed(request, env) ? await payClaimSync(env) : JSON.parse((await env.BAGS.get("pay_claim")) || "null");
+      const _sus = _claim ? "0" : await env.BAGS.get("suspended");
       data.suspended = SUSPEND_LEVELS.includes(_sus);
       data.suspendLevel = _sus === "admin" ? "admin" : (_sus === "1" ? "full" : null);
       data.suspendDue = SUSPEND_LEVELS.includes(_sus) ? ((await env.BAGS.get("suspend_due")) || null) : null;
@@ -958,7 +993,11 @@ export default {
       const admin = isAuthed(request, env);
       // What the owner owes us is theirs to see, not their customers'.
       if (!admin) { delete data.suspendDue; delete data.suspendOwed; }
-      else data.billingNotice = JSON.parse((await env.BAGS.get("billing_notice")) || "null");
+      else {
+        data.billingNotice = JSON.parse((await env.BAGS.get("billing_notice")) || "null");
+        data.payClaim = _claim ? { code: _claim.code, amount: _claim.amount } : null;
+        data.payRejected = (await env.BAGS.get("pay_rejected")) || null;
+      }
       if (!admin && Array.isArray(data.bags)) {
         data.bags = data.bags.map(b => {
           if (!b || typeof b !== "object") return b;
@@ -991,6 +1030,24 @@ export default {
     // Billing only: the client's next due date and amount, pushed by the billing
     // dashboard whenever they change. The admin counts down to a reminder from 2
     // days out. Separate from the kill-switch, which this never touches.
+    // The owner's own "I have paid": never blocked by the lock, since it is how the lock is lifted.
+    if (request.method === "POST" && path === "/api/pay-claim") {
+      if (!isAuthed(request, env)) return json({ error: "unauthorized" }, 401);
+      if (!String(env.SHOP_PAY_KEY || "").trim()) return json({ error: "Please send the M-Pesa message to Joel on WhatsApp: 0720 615 606." }, 503);
+      let pb; try { pb = await request.json(); } catch { pb = {}; }
+      let r, j;
+      try {
+        r = await fetch(payHook(env), { method: "POST", headers: { Authorization: payKey(env), "Content-Type": "application/json" }, body: JSON.stringify({ text: String(pb.text || "").slice(0, 2000) }) });
+        j = await r.json();
+      } catch { return json({ error: "We could not check that just now. Please try again in a minute, or send the message to Joel on WhatsApp." }, 502); }
+      if (!r.ok || !j || !j.ok) return json({ error: (j && j.error && r.status !== 404) ? j.error : "We could not check that just now. Please try again in a minute, or send the message to Joel on WhatsApp." }, r.status === 400 ? 400 : 502);
+      if (j.covers) {
+        await env.BAGS.put("pay_claim", JSON.stringify({ code: j.code, amount: j.amount, at: new Date().toISOString() }));
+        await env.BAGS.delete("pay_rejected");
+      }
+      return json({ ok: true, covers: !!j.covers, need: j.need || null });
+    }
+
     if (request.method === "POST" && path === "/api/billing-notice") {
       if (!isMaster(request, env)) return json({ error: "unauthorized" }, 401);
       let nb;

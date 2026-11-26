@@ -210,6 +210,8 @@ let accountSuspended = false;
 let suspendLevel = null;   // 'admin' = shop still live | 'full' = shop dark
 let suspendDue = null;     // billing due date the owner missed, YYYY-MM-DD
 let suspendOwed = null;    // what billing says they owe, in Ksh
+let payClaim = null;       // { code, amount }: a pasted M-Pesa message we are still checking
+let payRejected = null;    // the code of a pasted message we could not find
 let billingNotice = null;  // { due, amount } pushed by billing, for the pre-due reminder
 async function loadData() {
   const res = await fetch(`${API_BASE}/api/bags?_=${Date.now()}`, { headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } });
@@ -219,6 +221,7 @@ async function loadData() {
   clients = Array.isArray(json.clients) ? json.clients : [];
   expenses = Array.isArray(json.expenses) ? json.expenses : [];
   demand = Array.isArray(json.demand) ? json.demand : [];
+  payClaim = json.payClaim || null; payRejected = json.payRejected || null;
   accountSuspended = !!json.suspended; suspendLevel = json.suspendLevel || null; suspendDue = json.suspendDue || null; suspendOwed = json.suspendOwed || null; billingNotice = json.billingNotice || null;
 }
 
@@ -227,6 +230,42 @@ async function loadData() {
 // Heads-up from 2 days before the due date billing pushed, through the grace
 // days after it, until the bill is paid (billing then pushes the next date) or
 // the account is paused (the red banner takes over). Amber: nothing is locked yet.
+// "I have paid": the three steps, the button and the paste box, shared by the amber and the red bar.
+// `ink` is the bar's text colour, `amt` what to send ("Ksh 5,000").
+function payBoxHtml(amt, ink) {
+  const btn = 'font:inherit;font-weight:700;padding:8px 16px;border-radius:8px;border:1px solid ' + ink + ';cursor:pointer;';
+  return '<div style="font-weight:500;margin:8px auto 0;max-width:640px;text-align:left;">'
+    + '<b>How to pay</b><ol style="margin:4px 0 8px;padding-left:20px;">'
+    + '<li>Send ' + (amt || 'the amount') + ' by M-Pesa to <b>0720 615 606</b> (Joel Muthee Kamwaro).</li>'
+    + '<li>Copy the M-Pesa message you get back: press and hold it, then tap Copy.</li>'
+    + '<li>Tap <b>I have paid</b> below, paste the message and tap Send.</li></ol></div>'
+    + '<button type="button" id="payPaste" style="' + btn + 'background:#fff;color:#1a1a1a;">I have paid</button>'
+    + '<form id="payForm" hidden style="max-width:640px;margin:10px auto 0;text-align:left;">'
+    + '<textarea id="payText" aria-label="Your M-Pesa message" placeholder="Paste the whole message here. It starts with a code, like TKQ4AB12CD Confirmed." style="width:100%;box-sizing:border-box;min-height:84px;padding:8px 10px;border-radius:8px;border:1px solid #c9c9c9;font:inherit;font-weight:400;color:#1a1a1a;background:#fff;"></textarea>'
+    + '<div id="payErr" hidden style="margin-top:6px;font-weight:700;"></div>'
+    + '<button type="submit" style="' + btn + 'margin-top:8px;background:#1a1a1a;color:#fff;border-color:#1a1a1a;">Send</button></form>';
+}
+function payBoxWire() {
+  const p = document.getElementById('payPaste'), f = document.getElementById('payForm');
+  if (!p || !f) return;
+  p.onclick = () => { f.hidden = false; document.getElementById('payText').focus(); };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const err = document.getElementById('payErr'), btn = f.querySelector('button[type=submit]');
+    const text = document.getElementById('payText').value.trim();
+    err.hidden = true;
+    if (!text) { err.textContent = 'Paste the M-Pesa message first.'; err.hidden = false; return; }
+    btn.disabled = true;
+    try {
+      const res = await fetch(API_BASE + '/api/pay-claim', { method: 'POST', headers: { Authorization: 'Bearer ' + ADMIN_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j.ok) throw new Error(j.error || 'We could not check that just now. Please try again in a minute.');
+      if (j.covers === false) { err.textContent = 'Got it. That is less than the amount due, so Joel will check it first.'; err.hidden = false; return; }
+      location.reload();
+    } catch (ex) { err.textContent = ex.message; err.hidden = false; btn.disabled = false; }
+  };
+}
+
 function renderBillingReminder() {
   let r = document.getElementById('billingReminder');
   const n = billingNotice;
@@ -237,19 +276,26 @@ function renderBillingReminder() {
     const [y, m, d] = n.due.split('-').map(Number);
     days = Math.round((new Date(y, m - 1, d) - today) / 86400000);
   }
-  if (accountSuspended || days === null || days > 2) { if (r) r.remove(); return; }
+  if (accountSuspended || (!payClaim && (days === null || days > 7))) { if (r) r.remove(); return; }
   if (!r) {
     r = document.createElement('div');
     r.id = 'billingReminder';
     r.style.cssText = 'position:sticky;top:0;z-index:9000;background:#fff4e0;color:#7a4b00;border-bottom:1px solid #f0c77a;padding:12px 16px;text-align:center;font-size:14px;font-weight:600;line-height:1.4;';
     document.body.prepend(r);
   }
+  if (payClaim) {
+    r.style.background = '#e7f6ec'; r.style.color = '#1d5b33'; r.style.borderBottomColor = '#bfe0c9';
+    r.innerHTML = 'Thank you. We are checking M-Pesa ' + payClaim.code + ' (Ksh ' + Number(payClaim.amount).toLocaleString('en-KE') + '). Your admin is open.';
+    return;
+  }
   const bill = n.amount ? 'Your website bill of Ksh ' + Number(n.amount).toLocaleString('en-KE') : 'Your website bill';
   const date = n.due.split('-').reverse().join('/');
   const line = days > 0 ? bill + ' is due on ' + date + '. Kindly pay by then to avoid interruption. '
     : days === 0 ? bill + ' is due today. Kindly pay today to avoid interruption. '
     : bill + ' was due on ' + date + '. Kindly settle it to avoid interruption. ';
-  r.innerHTML = line + '<a href="https://wa.me/254720615606" style="color:#7a4b00;text-decoration:underline;">Message us</a>';
+  r.innerHTML = line + '<a href="https://wa.me/254720615606" style="color:#7a4b00;text-decoration:underline;">Message us</a>'
+    + payBoxHtml(n.amount ? 'Ksh ' + Number(n.amount).toLocaleString('en-KE') : '', '#7a4b00');
+  payBoxWire();
 }
 
 function renderSuspendedBanner() {
@@ -275,6 +321,9 @@ function renderSuspendedBanner() {
   b.innerHTML = suspendLevel === 'admin'
     ? (lead ? lead + ", so your admin is locked. " : "Your subscription is overdue, so your admin is locked. ") + "Your shop is still live and customers can still order. You can view your stock and sales, but selling, adding stock and syncing from Instagram are paused until it's restored. <a href=\"https://wa.me/254720615606\" style=\"color:#fff;text-decoration:underline;\">Message us</a>"
     : (lead ? lead + '. ' : '') + 'Your store is currently offline. Please contact Essence Automations to restore it. You can still view your inventory and sales, but selling, adding stock, syncing from Instagram and other changes are paused until it\'s restored. <a href="https://wa.me/254720615606" style="color:#fff;text-decoration:underline;">Message us</a>';
+  b.innerHTML += (payRejected ? '<div style="margin-top:8px;">We could not find M-Pesa ' + payRejected + ' on our side. Please paste the message for this payment.</div>' : '')
+    + payBoxHtml(owedTxt, '#fff') + '<div style="font-weight:500;margin-top:8px;">Your admin opens again as soon as you tap Send.</div>';
+  payBoxWire();
 }
 
 // ====== HELPERS ======
